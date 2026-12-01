@@ -232,13 +232,14 @@ if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
 
 # --- Native /v1/responses passthrough for Copilot CLI ---
+import gzip as _gzip
+import zlib as _zlib
 import json as _json
 import pathlib as _pathlib
 import httpx as _httpx
 from fastapi import Request as _Request
 from fastapi.responses import JSONResponse as _JSONResponse, Response as _Response, StreamingResponse as _StreamingResponse
 
-# Ensure our /v1/responses and /v1/chat/completions handlers take precedence over any inherited routes
 app.router.routes = [
     r for r in app.router.routes
     if getattr(r, "path", None) not in ("/v1/responses", "/v1/chat/completions", "/usage")
@@ -306,41 +307,26 @@ def _sanitize_schema(node):
         for item in node:
             _sanitize_schema(item)
 
-def _sanitize_tools(payload: dict):
-    for key in ("tools", "functions"):
-        if isinstance(payload.get(key), list):
-            for tool in payload[key]:
-                fn = tool.get("function") if isinstance(tool, dict) and "function" in tool else tool
-                if isinstance(fn, dict) and "parameters" in fn:
-                    _sanitize_schema(fn["parameters"])
-
 @app.get("/usage")
 def _get_usage():
     if not _USAGE_FILE.exists():
         return _JSONResponse({"total_usd": 0.0, "requests": 0})
     return _JSONResponse(_json.loads(_USAGE_FILE.read_text()))
 
-def _fix_null_required(node):
-    if isinstance(node, dict):
-        if 'required' in node and node['required'] is None:
-            node['required'] = []
-        if node.get('type') == 'object' and 'properties' in node and node['properties'] is None:
-            node['properties'] = {}
-        for v in node.values():
-            _fix_null_required(v)
-    elif isinstance(node, list):
-        for item in node:
-            _fix_null_required(item)
-
-
 async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaults: bool):
     raw_body = await request.body()
+    encoding = request.headers.get("content-encoding", "").lower()
+    if "gzip" in encoding:
+        raw_body = _gzip.decompress(raw_body)
+    elif "deflate" in encoding:
+        raw_body = _zlib.decompress(raw_body)
+
     model = "gpt-6.2-sol"
+    reencoded = False
     try:
         payload = _json.loads(raw_body)
         model = payload.get("model", model)
         _sanitize_schema(payload)
-        _fix_null_required(payload)
         if inject_gpt6_defaults and model.startswith("gpt-6"):
             if "reasoning" not in payload or not payload["reasoning"]:
                 payload["reasoning"] = {"effort": "medium"}
@@ -349,12 +335,17 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
         elif endpoint == "/chat/completions" and payload.get("stream"):
             payload.setdefault("stream_options", {})["include_usage"] = True
         raw_body = _json.dumps(payload).encode("utf-8")
-    except Exception:
-        pass
+        reencoded = True
+    except Exception as exc:
+        print(f"[{endpoint}] JSON parse skipped ({type(exc).__name__}: {exc})", flush=True)
+
+    skip_headers = {"host", "content-length", "user-agent", "accept-encoding"}
+    if reencoded:
+        skip_headers.add("content-encoding")
 
     headers = {
         k: v for k, v in request.headers.items()
-        if k.lower() not in ("host", "content-length", "user-agent", "accept-encoding")
+        if k.lower() not in skip_headers
     }
     headers["User-Agent"] = "claude-cli/2.0.1 (external, cli)"
 
