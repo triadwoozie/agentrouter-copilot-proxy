@@ -241,9 +241,12 @@ from fastapi import Request as _Request
 from fastapi.responses import JSONResponse as _JSONResponse, Response as _Response, StreamingResponse as _StreamingResponse
 
 try:
-    from compression import zstd as _zstd
-except ImportError:
-    _zstd = None
+    import brotli as _brotli
+    import zstandard as _zstandard
+except ImportError as exc:
+    raise RuntimeError(
+        "Brotli and zstandard packages are required for request decompression"
+    ) from exc
 
 _resp_client = _httpx.AsyncClient(base_url="https://agentrouter.org/v1", timeout=300.0)
 _USAGE_FILE = _pathlib.Path.home() / ".copilot" / "ar_usage.json"
@@ -307,15 +310,39 @@ def _sanitize_schema(node):
         for item in node:
             _sanitize_schema(item)
 
+def _decompress_body(raw_body: bytes, content_encoding: str) -> bytes:
+    encodings = [encoding.strip().lower() for encoding in content_encoding.split(",")]
+    encodings = [encoding for encoding in encodings if encoding and encoding != "identity"]
+    for encoding in reversed(encodings):
+        try:
+            if encoding in ("gzip", "x-gzip"):
+                raw_body = _gzip.decompress(raw_body)
+            elif encoding == "deflate":
+                try:
+                    raw_body = _zlib.decompress(raw_body)
+                except _zlib.error:
+                    raw_body = _zlib.decompress(raw_body, -_zlib.MAX_WBITS)
+            elif encoding == "br":
+                raw_body = _brotli.decompress(raw_body)
+            elif encoding == "zstd":
+                decompressor = _zstandard.ZstdDecompressor().decompressobj()
+                raw_body = decompressor.decompress(raw_body) + decompressor.flush()
+            else:
+                raise ValueError(f"Unsupported Content-Encoding: {encoding}")
+        except Exception as exc:
+            raise ValueError(f"Invalid {encoding} request body") from exc
+    return raw_body
+
 async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaults: bool):
     raw_body = await request.body()
-    encoding = request.headers.get("content-encoding", "").lower()
-    if "gzip" in encoding:
-        raw_body = _gzip.decompress(raw_body)
-    elif "deflate" in encoding:
-        raw_body = _zlib.decompress(raw_body)
-    elif "zstd" in encoding and _zstd is not None:
-        raw_body = _zstd.decompress(raw_body)
+    encoding = request.headers.get("content-encoding", "")
+    try:
+        raw_body = _decompress_body(raw_body, encoding)
+    except ValueError as exc:
+        return _JSONResponse(
+            {"error": {"message": str(exc), "type": "invalid_request_error"}},
+            status_code=400,
+        )
 
     model = "gpt-6.2-sol"
     reencoded = False
@@ -335,8 +362,10 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
     except Exception as exc:
         print(f"[{endpoint}] JSON parse skipped ({type(exc).__name__}: {exc}, enc={encoding})", flush=True)
 
-    skip_headers = {"host", "content-length", "user-agent", "accept-encoding"}
-    if reencoded:
+    skip_headers = {
+        "host", "content-length", "transfer-encoding", "user-agent", "accept-encoding"
+    }
+    if reencoded or encoding.strip():
         skip_headers.add("content-encoding")
 
     headers = {
