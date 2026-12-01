@@ -240,10 +240,10 @@ import httpx as _httpx
 from fastapi import Request as _Request
 from fastapi.responses import JSONResponse as _JSONResponse, Response as _Response, StreamingResponse as _StreamingResponse
 
-app.router.routes = [
-    r for r in app.router.routes
-    if getattr(r, "path", None) not in ("/v1/responses", "/v1/chat/completions", "/usage")
-]
+try:
+    from compression import zstd as _zstd
+except ImportError:
+    _zstd = None
 
 _resp_client = _httpx.AsyncClient(base_url="https://agentrouter.org/v1", timeout=300.0)
 _USAGE_FILE = _pathlib.Path.home() / ".copilot" / "ar_usage.json"
@@ -307,12 +307,6 @@ def _sanitize_schema(node):
         for item in node:
             _sanitize_schema(item)
 
-@app.get("/usage")
-def _get_usage():
-    if not _USAGE_FILE.exists():
-        return _JSONResponse({"total_usd": 0.0, "requests": 0})
-    return _JSONResponse(_json.loads(_USAGE_FILE.read_text()))
-
 async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaults: bool):
     raw_body = await request.body()
     encoding = request.headers.get("content-encoding", "").lower()
@@ -320,6 +314,8 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
         raw_body = _gzip.decompress(raw_body)
     elif "deflate" in encoding:
         raw_body = _zlib.decompress(raw_body)
+    elif "zstd" in encoding and _zstd is not None:
+        raw_body = _zstd.decompress(raw_body)
 
     model = "gpt-6.2-sol"
     reencoded = False
@@ -337,7 +333,7 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
         raw_body = _json.dumps(payload).encode("utf-8")
         reencoded = True
     except Exception as exc:
-        print(f"[{endpoint}] JSON parse skipped ({type(exc).__name__}: {exc})", flush=True)
+        print(f"[{endpoint}] JSON parse skipped ({type(exc).__name__}: {exc}, enc={encoding})", flush=True)
 
     skip_headers = {"host", "content-length", "user-agent", "accept-encoding"}
     if reencoded:
@@ -396,10 +392,16 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
 
     return _StreamingResponse(_iter(), status_code=resp.status_code, headers=resp_headers)
 
-@app.api_route("/v1/responses", methods=["POST"])
-async def _proxy_responses(request: _Request):
-    return await _forward_upstream("/responses", request, inject_gpt6_defaults=True)
-
-@app.api_route("/v1/chat/completions", methods=["POST"])
-async def _proxy_chat_completions(request: _Request):
-    return await _forward_upstream("/chat/completions", request, inject_gpt6_defaults=False)
+# Middleware runs before any catch-all route in the inherited proxy.py
+@app.middleware("http")
+async def _copilot_intercept(request: _Request, call_next):
+    path = request.url.path
+    if request.method == "POST" and path in ("/v1/responses", "/responses"):
+        return await _forward_upstream("/responses", request, inject_gpt6_defaults=True)
+    if request.method == "POST" and path in ("/v1/chat/completions", "/chat/completions"):
+        return await _forward_upstream("/chat/completions", request, inject_gpt6_defaults=False)
+    if request.method == "GET" and path == "/usage":
+        if not _USAGE_FILE.exists():
+            return _JSONResponse({"total_usd": 0.0, "requests": 0})
+        return _JSONResponse(_json.loads(_USAGE_FILE.read_text()))
+    return await call_next(request)
