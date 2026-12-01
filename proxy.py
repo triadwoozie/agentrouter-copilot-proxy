@@ -339,7 +339,7 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
     try:
         payload = _json.loads(raw_body)
         model = payload.get("model", model)
-        _sanitize_tools(payload)
+        _sanitize_schema(payload)
         _fix_null_required(payload)
         if inject_gpt6_defaults and model.startswith("gpt-6"):
             if "reasoning" not in payload or not payload["reasoning"]:
