@@ -320,6 +320,19 @@ def _get_usage():
         return _JSONResponse({"total_usd": 0.0, "requests": 0})
     return _JSONResponse(_json.loads(_USAGE_FILE.read_text()))
 
+def _fix_null_required(node):
+    if isinstance(node, dict):
+        if 'required' in node and node['required'] is None:
+            node['required'] = []
+        if node.get('type') == 'object' and 'properties' in node and node['properties'] is None:
+            node['properties'] = {}
+        for v in node.values():
+            _fix_null_required(v)
+    elif isinstance(node, list):
+        for item in node:
+            _fix_null_required(item)
+
+
 async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaults: bool):
     raw_body = await request.body()
     model = "gpt-6.2-sol"
@@ -327,6 +340,7 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
         payload = _json.loads(raw_body)
         model = payload.get("model", model)
         _sanitize_tools(payload)
+        _fix_null_required(payload)
         if inject_gpt6_defaults and model.startswith("gpt-6"):
             if "reasoning" not in payload or not payload["reasoning"]:
                 payload["reasoning"] = {"effort": "medium"}
