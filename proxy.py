@@ -300,7 +300,7 @@ def _record_usage(model: str, usage: dict):
 
 def _sanitize_schema(node):
     if isinstance(node, dict):
-        if "required" in node and not isinstance(node["required"], list):
+        if (node.get("type") == "object" or "required" in node) and not isinstance(node.get("required"), list):
             node["required"] = []
         if node.get("type") == "object" and node.get("properties") is None:
             node["properties"] = {}
@@ -380,6 +380,16 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
     if resp.status_code >= 400:
         err = await resp.aread()
         await resp.aclose()
+        try:
+            _dbg = _json.loads(raw_body)
+            _fn = next(
+                (t.get("function", t) for t in _dbg.get("tools", [])
+                 if (t.get("function") or t).get("name") == "fetch_copilot_cli_documentation"),
+                None,
+            )
+            print(f"[DEBUG 400] path={request.url.path} enc={request.headers.get('content-encoding')} fn={_json.dumps(_fn)}", flush=True)
+        except Exception as _e:
+            print(f"[DEBUG 400] raw_len={len(raw_body)} err={_e}", flush=True)
         print(f"[{endpoint} {resp.status_code}] {err.decode('utf-8', 'ignore')[:500]}", flush=True)
         return _Response(content=err, status_code=resp.status_code, media_type=resp.headers.get("content-type", "application/json"))
 
