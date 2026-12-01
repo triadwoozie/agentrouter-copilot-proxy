@@ -373,6 +373,7 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
         if k.lower() not in skip_headers
     }
     headers["User-Agent"] = "claude-cli/2.0.1 (external, cli)"
+    headers["Accept-Encoding"] = "identity"
 
     req = _resp_client.build_request("POST", endpoint, headers=headers, content=raw_body)
     resp = await _resp_client.send(req, stream=True)
@@ -412,7 +413,7 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
     async def _iter():
         buf = b""
         try:
-            async for chunk in resp.aiter_raw():
+            async for chunk in resp.aiter_bytes():
                 buf += chunk
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
