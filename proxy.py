@@ -230,3 +230,129 @@ if __name__ == "__main__":
     print(f"AgentRouter proxy  →  {TARGET}")
     print(f"Listening on http://127.0.0.1:{PORT}")
     uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
+
+# --- Native /v1/responses passthrough for Copilot CLI ---
+import json as _json
+import pathlib as _pathlib
+import httpx as _httpx
+from fastapi import Request as _Request
+from fastapi.responses import JSONResponse as _JSONResponse, Response as _Response, StreamingResponse as _StreamingResponse
+
+_resp_client = _httpx.AsyncClient(base_url="https://agentrouter.org/v1", timeout=300.0)
+_USAGE_FILE = _pathlib.Path.home() / ".copilot" / "ar_usage.json"
+
+_PRICING = {
+    "gpt-6.2-sol": (2.00, 0.10, 10.00),
+    "gpt-6.1-sol": (2.00, 0.10, 10.00),
+    "gpt-6.2-astra": (8.00, 0.40, 40.00),
+    "gpt-6-astra": (10.00, 1.00, 50.00),
+}
+
+def _calc_cost(model: str, inp: int, cached: int, out: int) -> float:
+    r_in, r_cache, r_out = _PRICING.get(model, (2.00, 0.10, 10.00))
+    if inp > 272_000:
+        r_in, r_cache, r_out = r_in * 2.0, r_cache * 2.0, r_out * 1.5
+    fresh = max(0, inp - cached)
+    return (fresh * r_in + cached * r_cache + out * r_out) / 1_000_000
+
+def _record_usage(model: str, usage: dict):
+    inp = int(usage.get("input_tokens", 0))
+    cached = int((usage.get("input_tokens_details") or {}).get("cached_tokens", 0))
+    out = int(usage.get("output_tokens", 0))
+    reasoning = int((usage.get("output_tokens_details") or {}).get("reasoning_tokens", 0))
+    cost = _calc_cost(model, inp, cached, out)
+
+    data = {"total_usd": 0.0, "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "requests": 0}
+    if _USAGE_FILE.exists():
+        try:
+            data.update(_json.loads(_USAGE_FILE.read_text()))
+        except Exception:
+            pass
+
+    data["total_usd"] = round(data["total_usd"] + cost, 6)
+    data["input_tokens"] += inp
+    data["cached_tokens"] += cached
+    data["output_tokens"] += out
+    data["reasoning_tokens"] += reasoning
+    data["requests"] += 1
+    _USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _USAGE_FILE.write_text(_json.dumps(data, indent=2) + "\n")
+
+    print(
+        f"[{model}] in={inp:,} (cached={cached:,}) | out={out:,} (reasoning={reasoning:,}) "
+        f"| turn=${cost:.4f} | total=${data['total_usd']:.4f}",
+        flush=True,
+    )
+
+@app.get("/usage")
+def _get_usage():
+    if not _USAGE_FILE.exists():
+        return _JSONResponse({"total_usd": 0.0, "requests": 0})
+    return _JSONResponse(_json.loads(_USAGE_FILE.read_text()))
+
+@app.api_route("/v1/responses", methods=["POST"])
+async def _proxy_responses(request: _Request):
+    raw_body = await request.body()
+    model = "gpt-6.2-sol"
+    try:
+        payload = _json.loads(raw_body)
+        model = payload.get("model", model)
+        payload["reasoning"] = {"effort": "low"}
+        if "max_output_tokens" not in payload:
+            payload["max_output_tokens"] = 8192
+        raw_body = _json.dumps(payload).encode("utf-8")
+    except Exception:
+        pass
+
+    headers = {
+        k: v for k, v in request.headers.items()
+        if k.lower() not in ("host", "content-length", "user-agent", "accept-encoding")
+    }
+    headers["User-Agent"] = "claude-cli/2.0.1 (external, cli)"
+
+    req = _resp_client.build_request("POST", "/responses", headers=headers, content=raw_body)
+    resp = await _resp_client.send(req, stream=True)
+
+    if resp.status_code >= 400:
+        err = await resp.aread()
+        await resp.aclose()
+        print(f"[responses {resp.status_code}] {err.decode('utf-8', 'ignore')[:500]}", flush=True)
+        return _Response(content=err, status_code=resp.status_code, media_type=resp.headers.get("content-type", "application/json"))
+
+    resp_headers = {
+        k: v for k, v in resp.headers.items()
+        if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")
+    }
+
+    if "text/event-stream" not in resp.headers.get("content-type", ""):
+        raw = await resp.aread()
+        await resp.aclose()
+        try:
+            usage = _json.loads(raw).get("usage")
+            if usage:
+                _record_usage(model, usage)
+        except Exception:
+            pass
+        return _Response(content=raw, status_code=resp.status_code, headers=resp_headers)
+
+    async def _iter():
+        buf = b""
+        try:
+            async for chunk in resp.aiter_raw():
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    s = line.strip()
+                    if s.startswith(b"data: ") and b"response.completed" in s:
+                        try:
+                            ev = _json.loads(s[6:])
+                            usage = (ev.get("response") or {}).get("usage")
+                            if usage:
+                                _record_usage(model, usage)
+                        except Exception:
+                            pass
+                yield chunk
+        finally:
+            await resp.aclose()
+
+    return _StreamingResponse(_iter(), status_code=resp.status_code, headers=resp_headers)
