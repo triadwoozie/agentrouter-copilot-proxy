@@ -238,6 +238,12 @@ import httpx as _httpx
 from fastapi import Request as _Request
 from fastapi.responses import JSONResponse as _JSONResponse, Response as _Response, StreamingResponse as _StreamingResponse
 
+# Ensure our /v1/responses and /v1/chat/completions handlers take precedence over any inherited routes
+app.router.routes = [
+    r for r in app.router.routes
+    if getattr(r, "path", None) not in ("/v1/responses", "/v1/chat/completions", "/usage")
+]
+
 _resp_client = _httpx.AsyncClient(base_url="https://agentrouter.org/v1", timeout=300.0)
 _USAGE_FILE = _pathlib.Path.home() / ".copilot" / "ar_usage.json"
 
@@ -246,20 +252,24 @@ _PRICING = {
     "gpt-6.1-sol": (2.00, 0.10, 10.00),
     "gpt-6.2-astra": (8.00, 0.40, 40.00),
     "gpt-6-astra": (10.00, 1.00, 50.00),
+    "deepseek-v4.1-flash": (0.30, 0.006, 1.20),
+    "deepseek-flash": (0.30, 0.006, 1.20),
 }
 
 def _calc_cost(model: str, inp: int, cached: int, out: int) -> float:
     r_in, r_cache, r_out = _PRICING.get(model, (2.00, 0.10, 10.00))
-    if inp > 272_000:
+    if model.startswith("gpt-6") and inp > 272_000:
         r_in, r_cache, r_out = r_in * 2.0, r_cache * 2.0, r_out * 1.5
     fresh = max(0, inp - cached)
     return (fresh * r_in + cached * r_cache + out * r_out) / 1_000_000
 
 def _record_usage(model: str, usage: dict):
-    inp = int(usage.get("input_tokens", 0))
-    cached = int((usage.get("input_tokens_details") or {}).get("cached_tokens", 0))
-    out = int(usage.get("output_tokens", 0))
-    reasoning = int((usage.get("output_tokens_details") or {}).get("reasoning_tokens", 0))
+    inp = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+    in_details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details") or {}
+    cached = int(in_details.get("cached_tokens") or usage.get("prompt_cache_hit_tokens") or 0)
+    out = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+    out_details = usage.get("output_tokens_details") or usage.get("completion_tokens_details") or {}
+    reasoning = int(out_details.get("reasoning_tokens") or 0)
     cost = _calc_cost(model, inp, cached, out)
 
     data = {"total_usd": 0.0, "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "requests": 0}
@@ -284,22 +294,46 @@ def _record_usage(model: str, usage: dict):
         flush=True,
     )
 
+def _sanitize_schema(node):
+    if isinstance(node, dict):
+        if "required" in node and not isinstance(node["required"], list):
+            del node["required"]
+        if node.get("type") == "object" and node.get("properties") is None:
+            node["properties"] = {}
+        for v in list(node.values()):
+            _sanitize_schema(v)
+    elif isinstance(node, list):
+        for item in node:
+            _sanitize_schema(item)
+
+def _sanitize_tools(payload: dict):
+    for key in ("tools", "functions"):
+        if isinstance(payload.get(key), list):
+            for tool in payload[key]:
+                fn = tool.get("function") if isinstance(tool, dict) and "function" in tool else tool
+                if isinstance(fn, dict) and "parameters" in fn:
+                    _sanitize_schema(fn["parameters"])
+
 @app.get("/usage")
 def _get_usage():
     if not _USAGE_FILE.exists():
         return _JSONResponse({"total_usd": 0.0, "requests": 0})
     return _JSONResponse(_json.loads(_USAGE_FILE.read_text()))
 
-@app.api_route("/v1/responses", methods=["POST"])
-async def _proxy_responses(request: _Request):
+async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaults: bool):
     raw_body = await request.body()
     model = "gpt-6.2-sol"
     try:
         payload = _json.loads(raw_body)
         model = payload.get("model", model)
-        payload["reasoning"] = {"effort": "low"}
-        if "max_output_tokens" not in payload:
-            payload["max_output_tokens"] = 8192
+        _sanitize_tools(payload)
+        if inject_gpt6_defaults and model.startswith("gpt-6"):
+            if "reasoning" not in payload or not payload["reasoning"]:
+                payload["reasoning"] = {"effort": "medium"}
+            if "max_output_tokens" not in payload:
+                payload["max_output_tokens"] = 8192
+        elif endpoint == "/chat/completions" and payload.get("stream"):
+            payload.setdefault("stream_options", {})["include_usage"] = True
         raw_body = _json.dumps(payload).encode("utf-8")
     except Exception:
         pass
@@ -310,13 +344,13 @@ async def _proxy_responses(request: _Request):
     }
     headers["User-Agent"] = "claude-cli/2.0.1 (external, cli)"
 
-    req = _resp_client.build_request("POST", "/responses", headers=headers, content=raw_body)
+    req = _resp_client.build_request("POST", endpoint, headers=headers, content=raw_body)
     resp = await _resp_client.send(req, stream=True)
 
     if resp.status_code >= 400:
         err = await resp.aread()
         await resp.aclose()
-        print(f"[responses {resp.status_code}] {err.decode('utf-8', 'ignore')[:500]}", flush=True)
+        print(f"[{endpoint} {resp.status_code}] {err.decode('utf-8', 'ignore')[:500]}", flush=True)
         return _Response(content=err, status_code=resp.status_code, media_type=resp.headers.get("content-type", "application/json"))
 
     resp_headers = {
@@ -343,10 +377,10 @@ async def _proxy_responses(request: _Request):
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
                     s = line.strip()
-                    if s.startswith(b"data: ") and b"response.completed" in s:
+                    if s.startswith(b"data: ") and s != b"data: [DONE]":
                         try:
                             ev = _json.loads(s[6:])
-                            usage = (ev.get("response") or {}).get("usage")
+                            usage = (ev.get("response") or {}).get("usage") or ev.get("usage")
                             if usage:
                                 _record_usage(model, usage)
                         except Exception:
@@ -356,3 +390,11 @@ async def _proxy_responses(request: _Request):
             await resp.aclose()
 
     return _StreamingResponse(_iter(), status_code=resp.status_code, headers=resp_headers)
+
+@app.api_route("/v1/responses", methods=["POST"])
+async def _proxy_responses(request: _Request):
+    return await _forward_upstream("/responses", request, inject_gpt6_defaults=True)
+
+@app.api_route("/v1/chat/completions", methods=["POST"])
+async def _proxy_chat_completions(request: _Request):
+    return await _forward_upstream("/chat/completions", request, inject_gpt6_defaults=False)
