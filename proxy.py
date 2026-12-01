@@ -298,7 +298,7 @@ def _record_usage(model: str, usage: dict):
 def _sanitize_schema(node):
     if isinstance(node, dict):
         if "required" in node and not isinstance(node["required"], list):
-            del node["required"]
+            node["required"] = []
         if node.get("type") == "object" and node.get("properties") is None:
             node["properties"] = {}
         for v in list(node.values()):
