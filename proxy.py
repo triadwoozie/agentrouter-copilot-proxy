@@ -224,12 +224,7 @@ async def models():
     }
 
 
-# ── Entry point ───────────────────────────────────────────────────────────────
-
-if __name__ == "__main__":
-    print(f"AgentRouter proxy  →  {TARGET}")
-    print(f"Listening on http://127.0.0.1:{PORT}")
-    uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
+# ── Entry point (defined at bottom after all middleware/routes) ─────────────────
 
 # --- Native /v1/responses passthrough for Copilot CLI ---
 import gzip as _gzip
@@ -445,3 +440,9 @@ async def _copilot_intercept(request: _Request, call_next):
             return _JSONResponse({"total_usd": 0.0, "requests": 0})
         return _JSONResponse(_json.loads(_USAGE_FILE.read_text()))
     return await call_next(request)
+
+
+if __name__ == "__main__":
+    print(f"AgentRouter proxy  →  {TARGET}")
+    print(f"Listening on http://127.0.0.1:{PORT}")
+    uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
