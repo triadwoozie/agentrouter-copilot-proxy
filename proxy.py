@@ -811,10 +811,20 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
                     file=sys.stderr,
                     flush=True,
                 )
-                return _openai_error_response(
-                    502,
-                    _json.dumps({"error": {"message": "Upstream completed without a content or tool-call delta.", "type": "upstream_error"}}).encode("utf-8"),
-                )
+                err_headers = {
+                    k: v for k, v in resp.headers.items()
+                    if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")
+                }
+
+                async def _empty_err_sse():
+                    yield _openai_error_sse(
+                        "Upstream completed without a content or tool-call delta.",
+                        "upstream_error",
+                        "empty_upstream_response",
+                    )
+                    yield b"data: [DONE]\n\n"
+
+                return _StreamingResponse(_empty_err_sse(), status_code=resp.status_code, headers=err_headers)
         break
 
     resp_headers = {
