@@ -252,6 +252,51 @@ _resp_client = _httpx.AsyncClient(
     limits=_httpx.Limits(max_keepalive_connections=0),
 )
 _USAGE_FILE = _pathlib.Path.home() / ".copilot" / "ar_usage.json"
+_REASONING_BY_TOOL_CALL_ID: dict[str, str] = {}
+
+
+def _cache_tool_reasoning(tool_call_ids: set[str], reasoning_text: str) -> None:
+    if not tool_call_ids:
+        return
+    for tc_id in tool_call_ids:
+        _REASONING_BY_TOOL_CALL_ID[tc_id] = reasoning_text
+    while len(_REASONING_BY_TOOL_CALL_ID) > 2000:
+        _REASONING_BY_TOOL_CALL_ID.pop(next(iter(_REASONING_BY_TOOL_CALL_ID)))
+
+
+def _record_chat_stream_event(
+    model: str,
+    ev: dict,
+    reasoning_parts: list[str],
+    tool_call_ids: set[str],
+) -> None:
+    usage = (ev.get("response") or {}).get("usage") or ev.get("usage")
+    if usage:
+        _record_usage(model, usage)
+    choices = ev.get("choices")
+    if not isinstance(choices, list):
+        return
+    updated = False
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            continue
+        rc = delta.get("reasoning_content")
+        if isinstance(rc, str) and rc:
+            reasoning_parts.append(rc)
+            updated = True
+        tcs = delta.get("tool_calls")
+        if isinstance(tcs, list):
+            for tc in tcs:
+                if isinstance(tc, dict):
+                    tc_id = tc.get("id")
+                    if isinstance(tc_id, str) and tc_id:
+                        tool_call_ids.add(tc_id)
+                        updated = True
+    if updated and tool_call_ids:
+        _cache_tool_reasoning(tool_call_ids, "".join(reasoning_parts))
 
 _PRICING = {
     "gpt-6.2-sol": (2.00, 0.10, 10.00),
@@ -301,6 +346,21 @@ def _record_usage(model: str, usage: dict):
     )
 
 def _sanitize_schema(node):
+    if isinstance(node, dict) and isinstance(node.get("messages"), list):
+        for msg in node["messages"]:
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            tcs = msg.get("tool_calls")
+            if isinstance(tcs, list) and tcs:
+                if "reasoning_content" not in msg or msg["reasoning_content"] is None:
+                    restored = ""
+                    for tc in tcs:
+                        if isinstance(tc, dict):
+                            tc_id = tc.get("id")
+                            if isinstance(tc_id, str) and tc_id in _REASONING_BY_TOOL_CALL_ID:
+                                restored = _REASONING_BY_TOOL_CALL_ID[tc_id]
+                                break
+                    msg["reasoning_content"] = restored
     if isinstance(node, dict):
         if (node.get("type") == "object" or "required" in node) and not isinstance(node.get("required"), list):
             node["required"] = []
@@ -647,6 +707,8 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
     pending_chat_events = []
     observed_chat_shapes = []
     initial_chat_events = []
+    stream_reasoning_parts = []
+    stream_tool_call_ids = set()
 
     def process_event(event: bytes) -> list[bytes]:
         nonlocal has_assistant_output, stream_had_error
@@ -688,6 +750,8 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
         pending_chat_events = []
         observed_chat_shapes = []
         initial_chat_events = []
+        stream_reasoning_parts = []
+        stream_tool_call_ids = set()
 
         req = _resp_client.build_request("POST", endpoint, headers=headers, content=raw_body)
         try:
@@ -752,9 +816,12 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
                         if s.startswith(b"data: ") and s != b"data: [DONE]":
                             try:
                                 ev = _json.loads(s[6:])
-                                usage = (ev.get("response") or {}).get("usage") or ev.get("usage")
-                                if usage:
-                                    _record_usage(model, usage)
+                                _record_chat_stream_event(
+                                    model,
+                                    ev,
+                                    stream_reasoning_parts,
+                                    stream_tool_call_ids,
+                                )
                             except Exception:
                                 pass
                         if not s:
@@ -904,9 +971,12 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
                         if s.startswith(b"data: ") and s != b"data: [DONE]":
                             try:
                                 ev = _json.loads(s[6:])
-                                usage = (ev.get("response") or {}).get("usage") or ev.get("usage")
-                                if usage:
-                                    _record_usage(model, usage)
+                                _record_chat_stream_event(
+                                    model,
+                                    ev,
+                                    stream_reasoning_parts,
+                                    stream_tool_call_ids,
+                                )
                             except Exception:
                                 pass
                         if not s:
