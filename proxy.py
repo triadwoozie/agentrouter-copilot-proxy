@@ -22,6 +22,7 @@ import asyncio
 import json
 import os
 import queue
+import sys
 import threading
 from pathlib import Path
 
@@ -231,6 +232,7 @@ import gzip as _gzip
 import zlib as _zlib
 import json as _json
 import pathlib as _pathlib
+import time as _time
 import httpx as _httpx
 from fastapi import Request as _Request
 from fastapi.responses import JSONResponse as _JSONResponse, Response as _Response, StreamingResponse as _StreamingResponse
@@ -243,7 +245,10 @@ except ImportError as exc:
         "Brotli and zstandard packages are required for request decompression"
     ) from exc
 
-_resp_client = _httpx.AsyncClient(base_url="https://agentrouter.org/v1", timeout=300.0)
+_resp_client = _httpx.AsyncClient(
+    base_url="https://agentrouter.org/v1",
+    timeout=_httpx.Timeout(connect=15.0, read=300.0, write=30.0, pool=15.0),
+)
 _USAGE_FILE = _pathlib.Path.home() / ".copilot" / "ar_usage.json"
 
 _PRICING = {
@@ -305,6 +310,265 @@ def _sanitize_schema(node):
         for item in node:
             _sanitize_schema(item)
 
+def _normalize_chat_sse_event(event: bytes) -> bytes | None:
+    lines = event.splitlines(keepends=True)
+    data_indexes = [
+        i for i, line in enumerate(lines)
+        if line.rstrip(b"\r\n").startswith(b"data:")
+    ]
+    if not data_indexes:
+        return event
+
+    data = b"\n".join(
+        lines[i].rstrip(b"\r\n").partition(b":")[2].lstrip()
+        for i in data_indexes
+    )
+    if data == b"[DONE]":
+        return event
+
+    try:
+        payload = _json.loads(data)
+    except (ValueError, UnicodeDecodeError):
+        return event
+    if not isinstance(payload, dict) or not isinstance(payload.get("choices"), list):
+        return event
+
+    reasoning_only = False
+    for choice in payload["choices"]:
+        if not isinstance(choice, dict):
+            continue
+        delta = choice.get("delta")
+        if not isinstance(delta, dict) or "reasoning_content" not in delta:
+            continue
+        delta.pop("reasoning_content")
+        if (
+            not delta
+            and choice.get("finish_reason") is None
+            and choice.get("logprobs") is None
+        ):
+            reasoning_only = True
+
+    if reasoning_only and all(
+        not isinstance(choice, dict)
+        or not isinstance(choice.get("delta"), dict)
+        or (
+            not choice["delta"]
+            and choice.get("finish_reason") is None
+            and choice.get("logprobs") is None
+        )
+        for choice in payload["choices"]
+    ):
+        return None
+
+    normalized_data = b"data: " + _json.dumps(
+        payload, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    output = []
+    first_data = True
+    for i, line in enumerate(lines):
+        if i not in data_indexes:
+            output.append(line)
+        elif first_data:
+            ending = b"\r\n" if line.endswith(b"\r\n") else b"\n"
+            output.append(normalized_data + ending)
+            first_data = False
+    return b"".join(output)
+
+def _chat_sse_has_assistant_output(event: bytes) -> bool:
+    for line in event.splitlines():
+        if not line.startswith(b"data:"):
+            continue
+        try:
+            payload = _json.loads(line.partition(b":")[2].lstrip())
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        choices = payload.get("choices")
+        if not isinstance(choices, list):
+            continue
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta")
+            if isinstance(delta, dict) and (
+                delta.get("content") or delta.get("tool_calls")
+            ):
+                return True
+    return False
+
+def _chat_sse_is_done(event: bytes) -> bool:
+    return any(
+        line.partition(b":")[2].strip() == b"[DONE]"
+        for line in event.splitlines()
+        if line.startswith(b"data:")
+    )
+
+def _chat_sse_error(event: bytes) -> object | None:
+    for line in event.splitlines():
+        if not line.startswith(b"data:"):
+            continue
+        try:
+            payload = _json.loads(line.partition(b":")[2].lstrip())
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(payload, dict) and payload.get("error") is not None:
+            return payload["error"]
+    return None
+
+def _chat_sse_shape(event: bytes) -> dict:
+    for line in event.splitlines():
+        if not line.startswith(b"data:"):
+            continue
+        try:
+            payload = _json.loads(line.partition(b":")[2].lstrip())
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        choices = payload.get("choices")
+        return {
+            "keys": sorted(payload.keys()),
+            "choices": [
+                {
+                    "delta_keys": sorted(choice.get("delta", {}).keys()),
+                    "content_type": type(choice.get("delta", {}).get("content")).__name__,
+                    "content_length": (
+                        len(choice.get("delta", {}).get("content"))
+                        if isinstance(choice.get("delta", {}).get("content"), str)
+                        else None
+                    ),
+                    "finish_reason": choice.get("finish_reason"),
+                }
+                for choice in choices
+                if isinstance(choice, dict) and isinstance(choice.get("delta"), dict)
+            ] if isinstance(choices, list) else [],
+        }
+    return {"keys": []}
+
+def _openai_error_response(status_code: int, body: bytes) -> _Response:
+    body_text = body.decode("utf-8", "replace")
+    print(
+        f"[upstream {status_code}] {body_text}",
+        file=sys.stderr,
+        flush=True,
+    )
+    try:
+        upstream_error = _json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        upstream_error = None
+
+    error = upstream_error.get("error") if isinstance(upstream_error, dict) else None
+    if isinstance(error, str):
+        error = {"message": error}
+    if not isinstance(error, dict):
+        message = body_text or f"Upstream request failed with HTTP {status_code}"
+        error = {"message": message}
+    message = error.get("message")
+    if not isinstance(message, str) or not message:
+        message = body_text or f"Upstream request failed with HTTP {status_code}"
+    error_type = error.get("type")
+    if not isinstance(error_type, str) or not error_type:
+        error_type = "upstream_error"
+    code = error.get("code")
+    if not isinstance(code, str):
+        code = None
+    param = error.get("param")
+    if not isinstance(param, str) and param is not None:
+        param = None
+    return _JSONResponse(
+        {
+            "error": {
+                "message": message,
+                "type": error_type,
+                "param": param,
+                "code": code,
+            }
+        },
+        status_code=status_code,
+    )
+
+def _openai_error_sse(message: str, error_type: str, code: str) -> bytes:
+    error = {
+        "error": {
+            "message": message,
+            "type": error_type,
+            "param": None,
+            "code": code,
+        }
+    }
+    return b"data: " + _json.dumps(error).encode("utf-8") + b"\n\n"
+
+def _chat_completion_json_to_sse(payload: dict, model: str) -> list[bytes]:
+    choices = payload.get("choices")
+    if not isinstance(choices, list):
+        return [
+            _openai_error_sse(
+                "Upstream returned an invalid chat completion response.",
+                "upstream_error",
+                "invalid_upstream_response",
+            ),
+            b"data: [DONE]\n\n",
+        ]
+
+    base = {
+        "id": payload.get("id") or "chatcmpl-proxy",
+        "object": "chat.completion.chunk",
+        "created": payload.get("created") or int(_time.time()),
+        "model": payload.get("model") or model,
+    }
+    events = []
+    for index, choice in enumerate(choices):
+        if not isinstance(choice, dict):
+            continue
+        message = choice.get("message") or choice.get("delta") or {}
+        if not isinstance(message, dict):
+            continue
+        delta = {
+            key: value for key, value in message.items()
+            if key != "reasoning_content"
+        }
+        if not (delta.get("content") or delta.get("tool_calls")):
+            continue
+        events.append(
+            {
+                **base,
+                "choices": [
+                    {"index": choice.get("index", index), "delta": delta, "finish_reason": None}
+                ],
+            }
+        )
+        events.append(
+            {
+                **base,
+                "choices": [
+                    {
+                        "index": choice.get("index", index),
+                        "delta": {},
+                        "finish_reason": choice.get("finish_reason") or "stop",
+                    }
+                ],
+            }
+        )
+
+    if not events:
+        return [
+            _openai_error_sse(
+                "Upstream completed without a content or tool-call delta.",
+                "upstream_error",
+                "empty_upstream_response",
+            ),
+            b"data: [DONE]\n\n",
+        ]
+    if payload.get("usage"):
+        events.append({**base, "choices": [], "usage": payload["usage"]})
+    return [
+        b"data: "
+        + _json.dumps(event, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        + b"\n\n"
+        for event in events
+    ] + [b"data: [DONE]\n\n"]
+
 def _decompress_body(raw_body: bytes, content_encoding: str) -> bytes:
     encodings = [encoding.strip().lower() for encoding in content_encoding.split(",")]
     encodings = [encoding for encoding in encodings if encoding and encoding != "identity"]
@@ -341,9 +605,11 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
 
     model = "gpt-6.2-sol"
     reencoded = False
+    stream_requested = False
     try:
         payload = _json.loads(raw_body)
         model = payload.get("model", model)
+        stream_requested = bool(payload.get("stream"))
         _sanitize_schema(payload)
         if inject_gpt6_defaults and model.startswith("gpt-6"):
             if "reasoning" not in payload or not payload["reasoning"]:
@@ -371,23 +637,29 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
     headers["Accept-Encoding"] = "identity"
 
     req = _resp_client.build_request("POST", endpoint, headers=headers, content=raw_body)
-    resp = await _resp_client.send(req, stream=True)
+    try:
+        resp = await _resp_client.send(req, stream=True)
+    except _httpx.TimeoutException as exc:
+        message = str(exc) or "The upstream request timed out"
+        return _openai_error_response(
+            504,
+            _json.dumps(
+                {"error": {"message": message, "type": "upstream_timeout"}}
+            ).encode("utf-8"),
+        )
+    except _httpx.HTTPError as exc:
+        message = str(exc) or "The upstream request could not be completed"
+        return _openai_error_response(
+            502,
+            _json.dumps(
+                {"error": {"message": message, "type": "upstream_error"}}
+            ).encode("utf-8"),
+        )
 
     if resp.status_code >= 400:
         err = await resp.aread()
         await resp.aclose()
-        try:
-            _dbg = _json.loads(raw_body)
-            _fn = next(
-                (t.get("function", t) for t in _dbg.get("tools", [])
-                 if (t.get("function") or t).get("name") == "fetch_copilot_cli_documentation"),
-                None,
-            )
-            print(f"[DEBUG 400] path={request.url.path} enc={request.headers.get('content-encoding')} fn={_json.dumps(_fn)}", flush=True)
-        except Exception as _e:
-            print(f"[DEBUG 400] raw_len={len(raw_body)} err={_e}", flush=True)
-        print(f"[{endpoint} {resp.status_code}] {err.decode('utf-8', 'ignore')[:500]}", flush=True)
-        return _Response(content=err, status_code=resp.status_code, media_type=resp.headers.get("content-type", "application/json"))
+        return _openai_error_response(resp.status_code, err)
 
     resp_headers = {
         k: v for k, v in resp.headers.items()
@@ -398,21 +670,103 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
         raw = await resp.aread()
         await resp.aclose()
         try:
-            usage = _json.loads(raw).get("usage")
+            completion = _json.loads(raw)
+            usage = completion.get("usage")
             if usage:
                 _record_usage(model, usage)
         except Exception:
-            pass
+            completion = None
+        if endpoint == "/chat/completions" and stream_requested:
+            if isinstance(completion, dict) and completion.get("error"):
+                return _openai_error_response(
+                    502,
+                    _json.dumps(completion).encode("utf-8"),
+                )
+            events = _chat_completion_json_to_sse(
+                completion if isinstance(completion, dict) else {},
+                model,
+            )
+
+            async def _json_as_sse():
+                for event in events:
+                    yield event
+
+            return _StreamingResponse(
+                _json_as_sse(),
+                media_type="text/event-stream",
+                headers={"cache-control": "no-cache", "x-accel-buffering": "no"},
+            )
         return _Response(content=raw, status_code=resp.status_code, headers=resp_headers)
 
     async def _iter():
+        if endpoint != "/chat/completions":
+            buf = b""
+            try:
+                async for chunk in resp.aiter_bytes():
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        s = line.strip()
+                        if s.startswith(b"data: ") and s != b"data: [DONE]":
+                            try:
+                                ev = _json.loads(s[6:])
+                                usage = (
+                                    (ev.get("response") or {}).get("usage")
+                                    or ev.get("usage")
+                                )
+                                if usage:
+                                    _record_usage(model, usage)
+                            except Exception:
+                                pass
+                    yield chunk
+            finally:
+                await resp.aclose()
+            return
+
         buf = b""
+        event_lines = []
+        has_assistant_output = False
+        stream_error = None
+        stream_had_error = False
+        pending_chat_events = []
+        observed_chat_shapes = []
+
+        def process_event(event: bytes) -> list[bytes]:
+            nonlocal has_assistant_output, stream_had_error
+            if len(observed_chat_shapes) < 40:
+                observed_chat_shapes.append(_chat_sse_shape(event))
+            normalized = _normalize_chat_sse_event(event)
+            if normalized is None:
+                return []
+            if _chat_sse_is_done(normalized):
+                return []
+            upstream_error = _chat_sse_error(normalized)
+            if upstream_error is not None:
+                stream_had_error = True
+                print(
+                    f"[{endpoint}] upstream SSE error: "
+                    f"{_json.dumps(upstream_error, ensure_ascii=False)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return [normalized]
+            if has_assistant_output:
+                return [normalized]
+            if _chat_sse_has_assistant_output(normalized):
+                has_assistant_output = True
+                ready = pending_chat_events + [normalized]
+                pending_chat_events.clear()
+                return ready
+            pending_chat_events.append(normalized)
+            return []
+
         try:
             async for chunk in resp.aiter_bytes():
                 buf += chunk
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
-                    s = line.strip()
+                    event_lines.append(line + b"\n")
+                    s = line.rstrip(b"\r")
                     if s.startswith(b"data: ") and s != b"data: [DONE]":
                         try:
                             ev = _json.loads(s[6:])
@@ -421,9 +775,55 @@ async def _forward_upstream(endpoint: str, request: _Request, inject_gpt6_defaul
                                 _record_usage(model, usage)
                         except Exception:
                             pass
-                yield chunk
+                    if not s:
+                        event = b"".join(event_lines)
+                        event_lines = []
+                        for normalized in process_event(event):
+                            yield normalized
+            if buf:
+                event_lines.append(buf)
+            if event_lines:
+                event = b"".join(event_lines)
+                for normalized in process_event(event):
+                    yield normalized
+        except _httpx.HTTPError as exc:
+            stream_error = exc
+            print(
+                f"[{endpoint}] upstream stream failed: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
         finally:
             await resp.aclose()
+        if stream_error is not None:
+            if isinstance(stream_error, _httpx.TimeoutException):
+                yield _openai_error_sse(
+                    str(stream_error) or "The upstream stream timed out",
+                    "upstream_timeout",
+                    "upstream_stream_timeout",
+                )
+            else:
+                yield _openai_error_sse(
+                    str(stream_error) or "The upstream stream failed",
+                    "upstream_error",
+                    "upstream_stream_error",
+                )
+            yield b"data: [DONE]\n\n"
+            return
+        if not has_assistant_output:
+            if not stream_had_error:
+                print(
+                    f"[{endpoint}] upstream completed without a content or "
+                    f"tool-call delta; event shapes={observed_chat_shapes}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                yield _openai_error_sse(
+                    "Upstream completed without a content or tool-call delta.",
+                    "upstream_error",
+                    "empty_upstream_response",
+                )
+        yield b"data: [DONE]\n\n"
 
     return _StreamingResponse(_iter(), status_code=resp.status_code, headers=resp_headers)
 
